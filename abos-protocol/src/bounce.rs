@@ -18,6 +18,18 @@ pub struct BufferBounceEngine {
     max_retransmissions: u32,
     /// Current retransmission count per shard
     retransmit_count: HashMap<[u8; 32], u32>,
+    /// NVIS window state: tracks whether the ionosphere is open for skywave
+    nvis_window_open: bool,
+    /// Jammer detection: number of consecutive jammed frames observed
+    jammer_consecutive_frames: u32,
+    /// Threshold before we declare a jammer present
+    jammer_threshold: u32,
+    /// Whether a jammer is currently detected
+    jammer_detected: bool,
+    /// Relay buffer: shards captured from the spectrum for store-and-forward
+    relay_buffer: Vec<Shard>,
+    /// Maximum relay buffer size
+    max_relay_buffer: usize,
 }
 
 impl BufferBounceEngine {
@@ -28,6 +40,12 @@ impl BufferBounceEngine {
             complementary_shards: Vec::new(),
             max_retransmissions,
             retransmit_count: HashMap::new(),
+            nvis_window_open: true,
+            jammer_consecutive_frames: 0,
+            jammer_threshold: 3,
+            jammer_detected: false,
+            relay_buffer: Vec::new(),
+            max_relay_buffer: 1024,
         }
     }
 
@@ -92,5 +110,104 @@ impl BufferBounceEngine {
         self.received_acks.clear();
         self.complementary_shards.clear();
         self.retransmit_count.clear();
+    }
+
+    // --- NVIS Window Management ----------------------------------------
+
+    /// Set the NVIS window state (open = skywave propagation possible)
+    pub fn set_nvis_window(&mut self, open: bool) {
+        self.nvis_window_open = open;
+    }
+
+    /// Whether the NVIS window is currently open for skywave transmission
+    pub fn nvis_window_open(&self) -> bool {
+        self.nvis_window_open
+    }
+
+    /// Whether a shard can be transmitted right now (NVIS open AND no jammer)
+    pub fn can_transmit(&self) -> bool {
+        self.nvis_window_open && !self.jammer_detected
+    }
+
+    // --- Jammer Detection ----------------------------------------------
+
+    /// Report a frame with elevated interference. Returns true if a jammer
+    /// is now declared (threshold crossed).
+    pub fn report_jammed_frame(&mut self) -> bool {
+        self.jammer_consecutive_frames += 1;
+        if self.jammer_consecutive_frames >= self.jammer_threshold {
+            self.jammer_detected = true;
+        }
+        self.jammer_detected
+    }
+
+    /// Report a clean frame (resets consecutive jammed counter).
+    pub fn report_clean_frame(&mut self) {
+        self.jammer_consecutive_frames = 0;
+        if self.jammer_consecutive_frames == 0 && !self.jammer_detected {
+            // Already clear
+        } else if self.jammer_consecutive_frames == 0 {
+            // Jammer cleared after enough clean frames
+            self.jammer_detected = false;
+        }
+    }
+
+    /// Whether a jammer is currently detected
+    pub fn jammer_detected(&self) -> bool {
+        self.jammer_detected
+    }
+
+    /// Clear the jammer state (e.g., after operator intervention)
+    pub fn clear_jammer(&mut self) {
+        self.jammer_detected = false;
+        self.jammer_consecutive_frames = 0;
+    }
+
+    // --- Relay Buffer (Store-and-Forward) ----------------------------
+
+    /// Capture a shard into the relay buffer for asynchronous forwarding.
+    /// Returns true if the shard was newly buffered, false if duplicate.
+    pub fn buffer_relay_shard(&mut self, shard: Shard) -> bool {
+        let is_dup = self
+            .relay_buffer
+            .iter()
+            .any(|s| s.shard_index == shard.shard_index && s.file_id == shard.file_id);
+        if is_dup {
+            return false;
+        }
+        if self.relay_buffer.len() < self.max_relay_buffer {
+            self.relay_buffer.push(shard);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retrieve all buffered relay shards (for re-emission).
+    pub fn relay_shards(&self) -> &[Shard] {
+        &self.relay_buffer
+    }
+
+    /// Number of shards in the relay buffer.
+    pub fn relay_buffer_count(&self) -> usize {
+        self.relay_buffer.len()
+    }
+
+    /// Remove a shard from the relay buffer after successful re-emission.
+    pub fn drain_relay_shard(&mut self, shard_index: u32, file_id: &[u8; 32]) -> Option<Shard> {
+        if let Some(pos) = self
+            .relay_buffer
+            .iter()
+            .position(|s| s.shard_index == shard_index && s.file_id == *file_id)
+        {
+            Some(self.relay_buffer.remove(pos))
+        } else {
+            None
+        }
+    }
+
+    /// Clear the relay buffer.
+    pub fn clear_relay_buffer(&mut self) {
+        self.relay_buffer.clear();
     }
 }
